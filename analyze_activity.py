@@ -486,6 +486,15 @@ WALLET_HISTORY_STATS_PAGE_LIMIT = 500
 WALLET_HISTORY_STATS_MAX_PAGES_PER_WALLET = 7
 WALLET_HISTORY_STATS_TIMEOUT_SECONDS = 10
 
+# Read-only per-wallet trading-style diagnostics (both-sides rate, sells, early exits).
+# Computed from the same activity rows as the history stats (no extra API calls),
+# stored in wallet_history_stats.json under "diag" and logged as [WALLET DIAG].
+# Nothing in alert scoring or filtering reads these values.
+WALLET_DIAG_ENABLED = True
+WALLET_DIAG_MIN_POSITION_NOTIONAL = 50.0   # ignore positions/markets with less buy notional (matches baseline floor)
+WALLET_DIAG_OPPOSITE_MIN_RATIO = 0.25      # opposite side counts only if its buys are >= 25% of the larger side
+WALLET_DIAG_EXIT_SHARE = 0.5               # position counts as exited if sold shares >= 50% of bought shares
+
 BET_ALERT_PROVEN_WALLET_TIERS = [
     {
         "name": "elite_roi_100_trades",
@@ -2264,6 +2273,128 @@ def get_activity_trade_notional(row):
     return 0.0
 
 
+def compute_wallet_trading_diagnostics(rows):
+    """Trading-style diagnostics from de-duplicated activity rows (v1 shape).
+
+    Returns a dict (values None when the denominator is empty):
+      markets_bought          markets with >= WALLET_DIAG_MIN_POSITION_NOTIONAL of BUYs
+      both_sides_rate         share of those markets where a second outcome was also bought
+                              with >= min notional AND >= WALLET_DIAG_OPPOSITE_MIN_RATIO of the larger side
+      buy_notional / sell_notional / sell_to_buy_ratio
+      positions_bought        (market, outcome) positions with >= min BUY notional
+      early_exit_rate         share of those positions where sold shares >= WALLET_DIAG_EXIT_SHARE of bought shares
+      median_exit_hold_hours  median of (last SELL - first BUY) for exited positions
+    Read-only; nothing in alert scoring uses it.
+    """
+    positions = {}
+    buy_notional_total = 0.0
+    sell_notional_total = 0.0
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+
+        side = str(row.get("side", "") or "").strip().upper()
+        if side not in {"BUY", "SELL"}:
+            continue
+
+        market_key = str(
+            row.get("conditionId") or row.get("slug") or row.get("marketSlug") or ""
+        ).strip().lower()
+        if not market_key:
+            continue
+
+        outcome_key = str(row.get("outcome") or row.get("asset") or "").strip().lower()
+        if not outcome_key:
+            continue
+
+        try:
+            shares = abs(float(row.get("size", 0) or 0))
+        except Exception:
+            shares = 0.0
+        notional = get_activity_trade_notional(row)
+        if shares <= 0 or notional <= 0:
+            continue
+
+        row_ts = parse_activity_timestamp_to_ts(
+            row.get("timestamp")
+            or row.get("createdAt")
+            or row.get("created_at")
+            or row.get("time")
+        )
+
+        pos = positions.setdefault(
+            (market_key, outcome_key),
+            {
+                "buy_shares": 0.0,
+                "buy_notional": 0.0,
+                "sell_shares": 0.0,
+                "first_buy_ts": None,
+                "last_sell_ts": None,
+            },
+        )
+
+        if side == "BUY":
+            pos["buy_shares"] += shares
+            pos["buy_notional"] += notional
+            buy_notional_total += notional
+            if row_ts is not None and (pos["first_buy_ts"] is None or row_ts < pos["first_buy_ts"]):
+                pos["first_buy_ts"] = row_ts
+        else:
+            pos["sell_shares"] += shares
+            sell_notional_total += notional
+            if row_ts is not None and (pos["last_sell_ts"] is None or row_ts > pos["last_sell_ts"]):
+                pos["last_sell_ts"] = row_ts
+
+    min_notional = WALLET_DIAG_MIN_POSITION_NOTIONAL
+
+    market_buys = defaultdict(list)
+    positions_bought = 0
+    exited = 0
+    exit_hold_hours = []
+
+    for (market_key, _outcome_key), pos in positions.items():
+        if pos["buy_notional"] < min_notional:
+            continue
+
+        market_buys[market_key].append(pos["buy_notional"])
+        positions_bought += 1
+
+        if pos["buy_shares"] > 0 and pos["sell_shares"] >= WALLET_DIAG_EXIT_SHARE * pos["buy_shares"]:
+            exited += 1
+            if pos["first_buy_ts"] is not None and pos["last_sell_ts"] is not None:
+                hold_hours = (pos["last_sell_ts"] - pos["first_buy_ts"]) / 3600.0
+                if hold_hours >= 0:
+                    exit_hold_hours.append(hold_hours)
+
+    markets_bought = len(market_buys)
+    both_sides = 0
+    for buys in market_buys.values():
+        ordered = sorted(buys, reverse=True)
+        if len(ordered) >= 2 and ordered[1] >= min_notional and ordered[1] >= WALLET_DIAG_OPPOSITE_MIN_RATIO * ordered[0]:
+            both_sides += 1
+
+    median_hold = None
+    if exit_hold_hours:
+        ordered_hold = sorted(exit_hold_hours)
+        mid = len(ordered_hold) // 2
+        if len(ordered_hold) % 2 == 1:
+            median_hold = ordered_hold[mid]
+        else:
+            median_hold = (ordered_hold[mid - 1] + ordered_hold[mid]) / 2.0
+
+    return {
+        "markets_bought": markets_bought,
+        "both_sides_rate": round(both_sides / markets_bought, 3) if markets_bought else None,
+        "buy_notional": round(buy_notional_total, 2),
+        "sell_notional": round(sell_notional_total, 2),
+        "sell_to_buy_ratio": round(sell_notional_total / buy_notional_total, 3) if buy_notional_total > 0 else None,
+        "positions_bought": positions_bought,
+        "early_exit_rate": round(exited / positions_bought, 3) if positions_bought else None,
+        "median_exit_hold_hours": round(median_hold, 2) if median_hold is not None else None,
+    }
+
+
 def fetch_wallet_history_stats(wallet):
     wallet = str(wallet or "").strip().lower()
     if not wallet.startswith("0x") or len(wallet) != 42:
@@ -2273,6 +2404,9 @@ def fetch_wallet_history_stats(wallet):
     cutoff_ts = time.time() - (WALLET_HISTORY_STATS_LOOKBACK_HOURS * 60 * 60)
     trade_keys = set()
     notionals = []
+    diag_rows = []
+    oldest_row_ts = None
+    hit_page_cap = False
     rows_seen = 0
     cursor = None
 
@@ -2336,6 +2470,8 @@ def fetch_wallet_history_stats(wallet):
 
             if row_ts is not None and row_ts >= cutoff_ts:
                 page_had_recent_row = True
+                if oldest_row_ts is None or row_ts < oldest_row_ts:
+                    oldest_row_ts = row_ts
 
 
             if row_ts is not None and row_ts < cutoff_ts:
@@ -2357,6 +2493,9 @@ def fetch_wallet_history_stats(wallet):
 
             trade_keys.add(trade_key)
 
+            if WALLET_DIAG_ENABLED:
+                diag_rows.append(row)
+
 
             notional = get_activity_trade_notional(row)
             if notional > 0:
@@ -2369,6 +2508,23 @@ def fetch_wallet_history_stats(wallet):
 
         if not page_had_recent_row:
             break
+
+    else:
+        # Every allowed page was full and still inside the lookback: history may be truncated.
+        hit_page_cap = True
+
+
+    diag = None
+    if WALLET_DIAG_ENABLED:
+        try:
+            diag = compute_wallet_trading_diagnostics(diag_rows)
+            diag["coverage_days"] = (
+                round((time.time() - oldest_row_ts) / 86400.0, 1) if oldest_row_ts is not None else None
+            )
+            diag["truncated"] = bool(hit_page_cap)
+        except Exception as e:
+            print(f"[WALLET DIAG error] wallet={wallet[-8:]} error={repr(e)}")
+            diag = None
 
 
     trade_count = len(trade_keys)
@@ -2390,7 +2546,7 @@ def fetch_wallet_history_stats(wallet):
             median_trade_notional = (sorted_notionals[middle - 1] + sorted_notionals[middle]) / 2.0
 
 
-    return {
+    result = {
         "wallet": wallet,
         "updated_ts": int(time.time()),
         "lookback_hours": WALLET_HISTORY_STATS_LOOKBACK_HOURS,
@@ -2400,6 +2556,10 @@ def fetch_wallet_history_stats(wallet):
         "avg_trade_notional": round(avg_trade_notional, 2),
         "median_trade_notional": round(median_trade_notional, 2),
     }
+    if diag is not None:
+        result["diag"] = diag
+
+    return result
 
 
 def get_wallet_history_stats(wallet):
@@ -2447,6 +2607,20 @@ def get_wallet_history_stats(wallet):
             f"median=${fresh.get('median_trade_notional')} "
             f"rows_seen={fresh.get('rows_seen')}"
         )
+        diag = fresh.get("diag")
+        if isinstance(diag, dict):
+            print(
+                "[WALLET DIAG] "
+                f"wallet={wallet[-8:]} "
+                f"markets={diag.get('markets_bought')} "
+                f"both_sides={diag.get('both_sides_rate')} "
+                f"sell_to_buy={diag.get('sell_to_buy_ratio')} "
+                f"positions={diag.get('positions_bought')} "
+                f"early_exit={diag.get('early_exit_rate')} "
+                f"exit_hold_h={diag.get('median_exit_hold_hours')} "
+                f"coverage_days={diag.get('coverage_days')} "
+                f"truncated={diag.get('truncated')}"
+            )
         return fresh
 
 
