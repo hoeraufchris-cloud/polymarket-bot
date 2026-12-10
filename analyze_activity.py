@@ -491,6 +491,19 @@ WALLET_HISTORY_STATS_TIMEOUT_SECONDS = 10
 # stored in wallet_history_stats.json under "diag" and logged as [WALLET DIAG].
 # Nothing in alert scoring or filtering reads these values.
 WALLET_DIAG_ENABLED = True
+
+# Display-only wallet x sport grading (see wallet_sport_grades.py). Logs a summary,
+# writes a snapshot JSON and stamps grade fields on newly recorded tracked/shadow rows.
+# Never changes alerts, scoring, filters or execution.
+WALLET_SPORT_GRADES_ENABLED = os.getenv("WALLET_SPORT_GRADES_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
+WALLET_SPORT_GRADES_REFRESH_SECONDS = 60 * 60
+WALLET_SPORT_GRADES = {}
+WALLET_SPORT_GRADES_TS = 0.0
+try:
+    import wallet_sport_grades as _wsg
+except Exception as _wsg_import_error:
+    _wsg = None
+    print(f"[WALLET SPORT GRADES] module unavailable ({_wsg_import_error!r})")
 WALLET_DIAG_MIN_POSITION_NOTIONAL = 50.0   # ignore positions/markets with less buy notional (matches baseline floor)
 WALLET_DIAG_OPPOSITE_MIN_RATIO = 0.25      # opposite side counts only if its buys are >= 25% of the larger side
 WALLET_DIAG_EXIT_SHARE = 0.5               # position counts as exited if sold shares >= 50% of bought shares
@@ -3528,6 +3541,8 @@ def apply_tracked_results_to_wallet_profiles(wallet_profiles):
         )
     except Exception as _blk_err:
         print(f"[DYNAMIC BLOCK ERROR] {repr(_blk_err)}")
+
+    refresh_wallet_sport_grades(tracked_bets_data, SHADOW_BETS)
 
     return wallet_profiles
 
@@ -6925,6 +6940,40 @@ def update_signal_stage_tracker(signal_stage_tracker, market_model_recommendatio
         "transitioned_total": transitioned_total,
     }
 
+def refresh_wallet_sport_grades(tracked_rows, shadow_rows, force=False):
+    """Recompute wallet x sport grades at most hourly. Display-only; never raises."""
+    global WALLET_SPORT_GRADES, WALLET_SPORT_GRADES_TS
+    try:
+        if not WALLET_SPORT_GRADES_ENABLED or _wsg is None:
+            return
+        if not force and (time.time() - WALLET_SPORT_GRADES_TS) < WALLET_SPORT_GRADES_REFRESH_SECONDS:
+            return
+        merged = {}
+        for _src in (shadow_rows, tracked_rows):
+            if isinstance(_src, dict):
+                for _k, _row in _src.items():
+                    if isinstance(_row, dict):
+                        merged[_k] = _row
+        grades = _wsg.compute_wallet_sport_grades(
+            merged.values(), category=FEE_CATEGORY if FEE_AWARE_ROI_ENABLED else "sports"
+        )
+        WALLET_SPORT_GRADES = grades
+        WALLET_SPORT_GRADES_TS = time.time()
+        for _line in _wsg.format_grades_log(grades):
+            print(_line)
+        _snapshot = {
+            "ts": grades.get("ts"),
+            "pool_roi_pct": grades.get("pool_roi_pct"),
+            "n": grades.get("n"),
+            "cells": [
+                {"wallet": w, "sport": sp, **v} for (w, sp), v in sorted(grades["cells"].items())
+            ],
+        }
+        save_json_atomic(f"{DATA_DIR}/wallet_sport_grades.json", _snapshot, indent=1)
+    except Exception as _wsg_err:
+        print(f"[WALLET SPORT GRADES ERROR] {repr(_wsg_err)}")
+
+
 def record_tracked_bet(g, tracked_bets, now_ts):
     if not isinstance(g, dict) or not isinstance(tracked_bets, dict):
         return
@@ -6971,6 +7020,21 @@ def record_tracked_bet(g, tracked_bets, now_ts):
         "resolved_ts": None,
         "resolution_price": None,
     }
+
+    # Display-only wallet x sport grade at the time of the signal.
+    try:
+        _cell = _wsg.lookup_cell(
+            WALLET_SPORT_GRADES,
+            tracked_bets[tracked_bet_key]["wallet"],
+            tracked_bets[tracked_bet_key]["sport"],
+        ) if _wsg is not None else None
+        if _cell:
+            tracked_bets[tracked_bet_key]["wallet_sport_n"] = _cell["n"]
+            tracked_bets[tracked_bet_key]["wallet_sport_roi_pct"] = _cell["roi_pct"]
+            tracked_bets[tracked_bet_key]["wallet_sport_shrunk_pct"] = _cell["shrunk_pct"]
+            tracked_bets[tracked_bet_key]["wallet_sport_status"] = _cell["status"]
+    except Exception:
+        pass
 
 _SIGNAL_METRICS_INDEX = {}
 
