@@ -175,7 +175,7 @@ def log_comparison(g, pm_price):
 
 KALSHI_ALERT_LINE_ENABLED = os.getenv("KALSHI_ALERT_LINE_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
 KALSHI_FEE_RATE = float(os.getenv("KALSHI_FEE_RATE", "0.07"))  # approx taker fee: rate * p * (1-p); verify at kalshi.com/fee-schedule
-PM_FEE_RATE = float(os.getenv("POLY_FEE_RATE_SPORTS", "0.05"))
+PM_FEE_RATE = float(os.getenv("POLY_FEE_RATE_SPORTS", "0.11"))
 _series_logged = False
 
 
