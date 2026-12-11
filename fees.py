@@ -10,10 +10,12 @@ Only TAKERS pay. Resting limit orders that fill as maker pay 0 (and may earn reb
 Geopolitics / world-events markets are fee-free.
 
 Rates below are defaults; override per category with env vars, e.g.
-    POLY_FEE_RATE_SPORTS=0.05
+    POLY_FEE_RATE_SPORTS=0.11
 or force one rate for everything with POLY_FEE_RATE_OVERRIDE.
-Check the live per-market value at clob.polymarket.com/fee-rate if you can; rates have
-changed several times in 2026 (sports went 0.03 -> 0.05 in July).
+Rates have changed several times in 2026. The sports default is the Polymarket US app
+taker coefficient measured from 12/10-12/11 fills and positions (0.110, matching the
+$10k-$50k 30-day taker volume tier in the CFTC filing; it is 0.117 below $10k and
+0.100 at $50k-$250k). The bot used 0.05 (global Polymarket rate) before this.
 
 Fee is modelled as USDC on top of stake (conservative: if Polymarket takes it in shares
 on buys, the economics are the same to within rounding).
@@ -21,7 +23,7 @@ on buys, the economics are the same to within rounding).
 import os
 
 DEFAULT_RATES = {
-    "sports": 0.05,
+    "sports": 0.11,
     "crypto": 0.07,
     "finance": 0.04,
     "politics": 0.04,

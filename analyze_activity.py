@@ -10501,8 +10501,11 @@ def send_pushover_bet_alert(g):
                 _cp = float(current_price)
                 if 0 < _cp < 1:
                     _aip = poly_fees.all_in_price(_cp, category=FEE_CATEGORY)
-                    _fee_pct = poly_fees.fee_pct_of_stake(_cp, category=FEE_CATEGORY) * 100
-                    fee_line_block = f"All-in: {round(_aip * 100, 1)}c (fee {round(_fee_pct, 1)}% of stake)"
+                    _aip_us = price_to_american_odds(_aip)
+                    _aip_us_str = "N/A" if _aip_us is None else (f"+{_aip_us}" if _aip_us > 0 else f"{_aip_us}")
+                    # Cents (= implied %), American and decimal odds so it can be compared
+                    # directly against the all-in decimal odds on Polymarket's order screen.
+                    fee_line_block = f"All-in: {round(_aip * 100, 1)}c | {_aip_us_str} | {1.0 / _aip:.2f}"
                     try:
                         _ep = float(entry_price)
                         if 0 < _ep < 1:
