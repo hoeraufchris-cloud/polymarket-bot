@@ -779,6 +779,13 @@ except Exception as _fees_import_error:
 
 FEE_AWARE_ROI_ENABLED = os.getenv("FEE_AWARE_ROI_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
 FEE_CATEGORY = os.getenv("FEE_CATEGORY", "sports").strip().lower() or "sports"
+# Display only: the alert shows "Min take" = lowest all-in decimal odds worth taking, i.e. the
+# decimal at which Net Edge (sharp entry / all-in - 1) falls to this floor. Not a filter.
+# Tentative default (-5% = paying about the sharp's price); pending the net-of-fee backtest.
+try:
+    ALERT_MIN_NET_EDGE_PCT = float(os.getenv("ALERT_MIN_NET_EDGE_PCT", "-5.0"))
+except ValueError:
+    ALERT_MIN_NET_EDGE_PCT = -5.0
 # Backtest (16k resolved alerts, net of fees): BETs where the all-in price is >5% worse than the
 # sharp's entry returned about -12.6% net ROI (n=610), negative in both halves of the data.
 # Downgrade those BETs to LEAN with a capped stake. Set VS_SHARP_LEAN_CAP_ENABLED=0 to disable.
@@ -10510,6 +10517,9 @@ def send_pushover_bet_alert(g):
                         _ep = float(entry_price)
                         if 0 < _ep < 1:
                             fee_line_block += f" | Net Edge: {((_ep / _aip) - 1) * 100:+.1f}%"
+                            _floor_mult = 1.0 + ALERT_MIN_NET_EDGE_PCT / 100.0
+                            if _floor_mult > 0:
+                                fee_line_block += f"\nMin take: {_floor_mult / _ep:.2f}"
                     except (TypeError, ValueError):
                         pass
                     fee_line_block += "\n"
