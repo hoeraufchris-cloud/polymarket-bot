@@ -204,6 +204,10 @@ try:
     import kalshi_compare
 except Exception:
     kalshi_compare = None
+try:
+    import odds_compare
+except Exception:
+    odds_compare = None
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -10495,6 +10499,16 @@ def send_pushover_bet_alert(g):
             except Exception:
                 kalshi_line_block = ""
 
+        # The Odds API price check (Novig/Kalshi/Polymarket US): log-only in a background thread,
+        # so alert delivery is never delayed. The alert line is OFF unless ODDS_COMPARE_ALERT_ENABLED=1.
+        odds_line_block = ""
+        if odds_compare:
+            try:
+                odds_compare.log_comparison(g, current_price)
+                odds_line_block = odds_compare.alert_line(g, current_price)
+            except Exception:
+                odds_line_block = ""
+
         fee_line_block = ""
         try:
             if FEE_AWARE_ROI_ENABLED and poly_fees:
@@ -10524,6 +10538,7 @@ def send_pushover_bet_alert(g):
             f"Est Now: {current_price_str}/{current_price_pct_str} | Sharp Entry: {entry_price_str}/{entry_price_pct_str}\n"
             f"{fee_line_block}"
             f"{kalshi_line_block}"
+            f"{odds_line_block}"
             f"Followers: {followers_display}\n"
             f"Start: {start_str}\n"
             f"Last Bet Placed: {last_bet_str}\n"
